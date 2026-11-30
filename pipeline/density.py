@@ -17,6 +17,7 @@ from pipeline import PROJECT_DIR
 # Map families: rigid fit of the RNA, and local fit (see density/density_maps.py)
 FAMILIES = {"global": "global", "local": "local/align10_out10"}
 
+DEPOSITED_MAP = PROJECT_DIR / "density" / "emd_42499.mrc"  # sharpened; its grid is the maps'
 REF_PDB = PROJECT_DIR / "structures" / "9CBU_fixed.pdb"
 RNA_SEL = "nucleic and not element H and not (resid 22 and name P OP1 OP2)"
 CORE_SEL = "not resid 63:88 229:245 284:295 332:335 364:402"
@@ -76,17 +77,23 @@ def group_means(ensemble, labels, chunk_frames=64):
 
 
 def half_maps():
-    """The two Con2 half maps of EMD-42499."""
-    return [read_mrc(PROJECT_DIR / "density" / f"emd_42499_Con2-2.2A_half_{h}.mrc") for h in "AB"]
+    """The two Con2 half maps of EMD-42499, on the grid of the deposited map (and of the
+    simulation maps): their headers differ from it by ~1e-6 Å per voxel."""
+    params = read_mrc(DEPOSITED_MAP).params
+    halves = [read_mrc(PROJECT_DIR / "density" / f"emd_42499_Con2-2.2A_half_{h}.mrc") for h in "AB"]
+    for half in halves:
+        shift = np.abs(np.subtract(half.params.origin, params.origin)) + np.abs(
+            np.subtract(half.params.delta, params.delta)
+        ) * np.array(params.shape)
+        if half.params.shape != params.shape or shift.max() > 1e-3:
+            raise ValueError(f"Half map grid differs from {DEPOSITED_MAP.name}: {half.params}")
+    return [Grid(half.array, params) for half in halves]
 
 
 def reference_maps():
     """Cryo-EM maps of EMD-42499: mean of the Con2 half maps ("half"), and the sharpened map."""
     half = half_maps()
-    return {
-        "half": 0.5 * (half[0] + half[1]),
-        "sharpened": read_mrc(PROJECT_DIR / "density" / "emd_42499.mrc"),
-    }
+    return {"half": 0.5 * (half[0] + half[1]), "sharpened": read_mrc(DEPOSITED_MAP)}
 
 
 @functools.cache
@@ -202,6 +209,11 @@ def best_tempfactor(tempfactors, cc, resolution=0.1):
 # With the centred rows S (block maps, then the two half maps) and their Gram matrix
 # G = S Sᵀ, a map Σ c_i S_i with Σ c_i = 1 is centred, and its correlation with the
 # reference Σ d_i S_i is cᵀGd / √(cᵀGc · dᵀGd): exact, without forming the maps.
+#
+# Each correlation is corrected for the noise of the reference (Spearman). With half maps
+# A = S + n_A, B = S + n_B (independent noise of equal variance), ρ = CC(A, B) and the
+# mixture u·A + (1 - u)·B has reliability rel(u) = ρ / (ρ + k(1 - ρ)), k = u² + (1 - u)²
+# (2ρ / (1 + ρ) at u = ½). CC(X, mixture) / √rel(u) estimates CC(X, S) for any u.
 
 
 def _gram(*rows):
@@ -214,6 +226,15 @@ def _cc(gram, c, d):
     # Correlations of the maps of coefficients `c` (..., n) and `d` (..., n)
     gc, gd = c @ gram, d @ gram
     return (gc * d).sum(-1) / np.sqrt((gc * c).sum(-1) * (gd * d).sum(-1))
+
+
+def _reliability(gram, halves):
+    # rel(u) of the half-map weights `halves` (..., 2); the half maps are the last rows of `gram`
+    rho = gram[-2, -1] / np.sqrt(gram[-2, -2] * gram[-1, -1])
+    if rho <= 0:
+        raise ValueError(f"Half maps not positively correlated (ρ = {rho:.3f}): no reliability")
+    k = (np.asarray(halves) ** 2).sum(-1)
+    return rho / (rho + k * (1 - rho))
 
 
 def _draws(n_blocks, n_resamples, rng):
@@ -238,8 +259,9 @@ def _result(values, confidence_level):
 
 def cc_bootstrap(values, weights, half_values, n_resamples=200, confidence_level=0.95, rng=None):
     """Correlation of the mean of block `values` (n_blocks, n_voxels), weighted by `weights`,
-    with the mean of the two `half_values` (2, n_voxels). Bayesian bootstrap: Dirichlet(1)
-    weights on the blocks (times `weights`) and on the half maps."""
+    with the mean of the two `half_values` (2, n_voxels), corrected for the reference noise.
+    Bayesian bootstrap: Dirichlet(1) weights on the blocks (times `weights`) and on the half
+    maps."""
     weights = np.asarray(weights, dtype=np.float64)
     gram = _gram(values, half_values)
     w, h = _draws(len(weights), n_resamples, rng)
@@ -248,7 +270,7 @@ def cc_bootstrap(values, weights, half_values, n_resamples=200, confidence_level
     d = np.zeros((len(c), len(gram)))
     c = np.hstack([c, np.zeros((len(c), 2))])
     d[:, -2:] = h
-    return _result(_cc(gram, c, d), confidence_level)
+    return _result(_cc(gram, c, d) / np.sqrt(_reliability(gram, h)), confidence_level)
 
 
 def mixture_cc_bootstrap(
@@ -263,7 +285,7 @@ def mixture_cc_bootstrap(
     rng=None,
 ):
     """Correlation of f·P + (1 - f)·A with the mean of the two `half_values` (2, n_voxels),
-    for each f of `fractions`. P and A are the means of the block maps `present` and `absent`
+    corrected for the reference noise, for each f of `fractions`. P and A are the means of the block maps `present` and `absent`
     (n_blocks, n_voxels) weighted by their frame counts; a block missing one of them has a
     count of 0. Bayesian bootstrap as `cc_bootstrap`, with the same weight for the present
     and absent maps of a block. Returns the `BootstrapResult` of the correlations (per f)
@@ -280,6 +302,6 @@ def mixture_cc_bootstrap(
     )
     d = np.zeros(c.shape[1:])
     d[:, -2:] = h
-    cc = _cc(gram, c, d).T  # (1 + n_resamples, n_fractions)
+    cc = _cc(gram, c, d).T / np.sqrt(_reliability(gram, h))[:, None]  # (1 + n_resamples, n_f)
     best = np.asarray(fractions)[np.argmax(cc, axis=1)]
     return _result(cc, confidence_level), _result(best, confidence_level)
